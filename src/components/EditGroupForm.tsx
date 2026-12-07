@@ -13,9 +13,8 @@ import { BROWSER_OPTIONS } from "../lib/types";
 type EditGroupFormProps = {
   group: LinkGroup;
   onUpdate: (
-    groupId: string,
-    title: string,
-    browser: Browser,
+    group: LinkGroup,
+    edits: { title?: string; browser?: Browser },
   ) => Promise<boolean>;
 };
 
@@ -37,7 +36,11 @@ export default function EditGroupForm({ group, onUpdate }: EditGroupFormProps) {
                 });
                 return;
               }
-              const success = await onUpdate(group.id, title, values.browser);
+              const browser = values.browser as Browser;
+              const edits: { title?: string; browser?: Browser } = {};
+              if (title !== group.title) edits.title = title;
+              if (browser !== (group.browser ?? "")) edits.browser = browser;
+              const success = await onUpdate(group, edits);
               if (success) {
                 pop();
               }

@@ -6,12 +6,14 @@ import {
   Toast,
   useNavigation,
 } from "@raycast/api";
+import type { LinkItem } from "../lib/types";
 
 type AddLinkFormProps = {
-  onCreate: (title: string, url: string) => Promise<boolean>;
+  link?: LinkItem;
+  onSave: (title: string, url: string) => Promise<boolean>;
 };
 
-export default function AddLinkForm({ onCreate }: AddLinkFormProps) {
+export default function AddLinkForm({ link, onSave }: AddLinkFormProps) {
   const { pop } = useNavigation();
 
   return (
@@ -19,7 +21,7 @@ export default function AddLinkForm({ onCreate }: AddLinkFormProps) {
       actions={
         <ActionPanel>
           <Action.SubmitForm
-            title="Add Link"
+            title={link ? "Save Link" : "Add Link"}
             onSubmit={async (values) => {
               const title = (values.title ?? "").trim();
               const url = (values.url ?? "").trim();
@@ -31,8 +33,7 @@ export default function AddLinkForm({ onCreate }: AddLinkFormProps) {
                 return;
               }
 
-              const created = await onCreate(title, url);
-              if (created) {
+              if (await onSave(title, url)) {
                 pop();
               }
             }}
@@ -43,10 +44,16 @@ export default function AddLinkForm({ onCreate }: AddLinkFormProps) {
       <Form.TextField
         id="title"
         title="Title"
+        defaultValue={link?.title}
         placeholder="e.g. GitHub"
         autoFocus
       />
-      <Form.TextField id="url" title="URL" placeholder="https://…" />
+      <Form.TextField
+        id="url"
+        title="URL"
+        defaultValue={link?.url}
+        placeholder="https://…"
+      />
     </Form>
   );
 }

@@ -15,7 +15,7 @@ type EditLinksFormProps = {
   onSave: (
     removeIds: string[],
     addUrls: string[],
-  ) => Promise<{ removed: number; added: number }>;
+  ) => Promise<{ removed: number; added: number } | undefined>;
 };
 
 export default function EditLinksForm({ links, onSave }: EditLinksFormProps) {
@@ -74,6 +74,7 @@ export default function EditLinksForm({ links, onSave }: EditLinksFormProps) {
                 .map((link) => link.id);
 
               const result = await onSave(removeIds, addUrls);
+              if (!result) return;
 
               if (result.removed === 0 && result.added === 0) {
                 await showToast({

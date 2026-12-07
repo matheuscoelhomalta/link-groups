@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import type { LinkDB, LinkGroup, LinkItem } from "./types";
 
@@ -48,7 +49,13 @@ export function reconcileOfflineDB(
   baseline: LinkDB,
   local: LinkDB,
   remote: LinkDB,
+  preferShared = false,
 ): LinkDB {
+  function mergeField<T>(before: T, edited: T, shared: T): T {
+    if (edited === before || (preferShared && shared !== before)) return shared;
+    return edited;
+  }
+
   const before = new Map(baseline.groups.map((group) => [group.id, group]));
   const after = new Map(local.groups.map((group) => [group.id, group]));
   const groups = remote.groups.flatMap((group) => {
@@ -70,18 +77,16 @@ export function reconcileOfflineDB(
       return [
         {
           ...link,
-          title:
-            editedLink.title !== oldLink.title ? editedLink.title : link.title,
-          url: editedLink.url !== oldLink.url ? editedLink.url : link.url,
+          title: mergeField(oldLink.title, editedLink.title, link.title),
+          url: mergeField(oldLink.url, editedLink.url, link.url),
         },
       ];
     });
     return [
       {
         ...group,
-        title: edited.title !== previous.title ? edited.title : group.title,
-        browser:
-          edited.browser !== previous.browser ? edited.browser : group.browser,
+        title: mergeField(previous.title, edited.title, group.title),
+        browser: mergeField(previous.browser, edited.browser, group.browser),
         links: reconcileOrder(previous.links, edited.links, links),
       },
     ];
@@ -90,6 +95,71 @@ export function reconcileOfflineDB(
     ...remote,
     groups: reconcileOrder(baseline.groups, local.groups, groups),
   };
+}
+
+export type SyncConflict = { field: string; local: string; shared: string };
+
+export function compareSyncEdits(base: LinkDB, local: LinkDB, shared: LinkDB) {
+  const conflicts: SyncConflict[] = [];
+  let deletion = false;
+  function compareField(
+    field: string,
+    before: string,
+    edited: string,
+    remote: string,
+  ) {
+    if (edited !== before && remote !== before && edited !== remote) {
+      conflicts.push({ field, local: edited, shared: remote });
+    }
+  }
+
+  function compareGroup(
+    before: LinkGroup,
+    edited: LinkGroup,
+    remote: LinkGroup,
+  ) {
+    compareField(
+      `${before.title} · Title`,
+      before.title,
+      edited.title,
+      remote.title,
+    );
+    compareField(
+      `${before.title} · Browser`,
+      before.browser ?? "",
+      edited.browser ?? "",
+      remote.browser ?? "",
+    );
+    for (const link of before.links) {
+      const localLink = edited.links.find(({ id }) => id === link.id);
+      const sharedLink = remote.links.find(({ id }) => id === link.id);
+      if (!localLink || !sharedLink) {
+        const survivor = localLink ?? sharedLink;
+        deletion ||= !!survivor && !isDeepStrictEqual(survivor, link);
+        continue;
+      }
+      const title = `${before.title} · ${link.title}`;
+      compareField(
+        `${title} · Title`,
+        link.title,
+        localLink.title,
+        sharedLink.title,
+      );
+      compareField(`${title} · URL`, link.url, localLink.url, sharedLink.url);
+    }
+  }
+
+  for (const group of base.groups) {
+    const edited = local.groups.find(({ id }) => id === group.id);
+    const remote = shared.groups.find(({ id }) => id === group.id);
+    if (edited && remote) {
+      compareGroup(group, edited, remote);
+    } else {
+      const survivor = edited ?? remote;
+      deletion ||= !!survivor && !isDeepStrictEqual(survivor, group);
+    }
+  }
+  return { conflicts, deletion };
 }
 
 export type ImportMode = "merge" | "replace";

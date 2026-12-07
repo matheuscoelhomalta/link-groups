@@ -5,6 +5,7 @@ import AddGroupForm from "./components/AddGroupForm";
 import ChangeBrowserForm from "./components/ChangeBrowserForm";
 import DataTransferActions from "./components/DataTransferActions";
 import EditGroupForm from "./components/EditGroupForm";
+import SyncActions from "./components/SyncActions";
 import GroupLinks from "./group-links";
 import { useLinkGroupActions } from "./hooks/useLinkGroupActions";
 import { openAllUrls } from "./lib/openAll";
@@ -33,7 +34,15 @@ export default function LinkGroupsCommand() {
         })}`;
   const navigationTitle = [
     "Link Groups",
-    syncStatus?.unavailable ? "Sync unavailable" : undefined,
+    syncStatus?.pending ? "Saved on this Mac · Sync pending" : undefined,
+    syncStatus?.review ? "Sync conflicts" : undefined,
+    syncStatus && !syncStatus.configured ? "Sync paused" : undefined,
+    syncStatus?.issue
+      ? "Sync needs attention"
+      : syncStatus?.unavailable
+        ? "Sync unavailable"
+        : undefined,
+    syncStatus?.recovery ? "Recovery backup available" : undefined,
     lastSync,
   ]
     .filter(Boolean)
@@ -56,6 +65,7 @@ export default function LinkGroupsCommand() {
               target={<AddGroupForm onCreate={addGroup} />}
             />
             <DataTransferActions db={db} onImport={importData} />
+            <SyncActions status={syncStatus} />
           </ActionPanel>
         }
       />
@@ -145,6 +155,7 @@ export default function LinkGroupsCommand() {
                 </ActionPanel.Section>
 
                 <DataTransferActions db={db} onImport={importData} />
+                <SyncActions status={syncStatus} />
               </ActionPanel>
             }
           />

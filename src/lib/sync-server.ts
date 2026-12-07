@@ -1,7 +1,7 @@
 // Each invocation holds the same OS lock through the read and atomic replacement.
 // SSH only transports requests; no listening server or background service is needed.
 export const SYNC_SERVER = String.raw`
-import fcntl, json, os, shutil, sys, tempfile
+import fcntl, json, os, shutil, sys, tempfile, uuid
 from pathlib import Path
 
 # The client shows stderr to the user, so report the message without a traceback.
@@ -57,6 +57,17 @@ def save(state):
         os.fsync(output.fileno())
     os.replace(temporary, database)
 
+def received(state, receipt):
+    return state is not None and receipt is not None and receipt["id"] in (
+        state.get("reconciliations", {}).get(receipt["clientId"], [])
+    )
+
+def visible_state(state, receipt):
+    response = {key: value for key, value in state.items() if key != "reconciliations"}
+    if received(state, receipt):
+        response["receiptId"] = receipt["id"]
+    return response
+
 with (root / "database.lock").open("a") as lock:
     os.chmod(root / "database.lock", 0o600)
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -65,6 +76,8 @@ with (root / "database.lock").open("a") as lock:
         if state is not None:
             if state.get("version") != 1 or not isinstance(state.get("revision"), int):
                 raise ValueError("Invalid sync database")
+            if "databaseId" in state and (not isinstance(state["databaseId"], str) or not state["databaseId"]):
+                raise ValueError("Invalid sync database identity")
             receipts = state.get("reconciliations", {})
             if not isinstance(receipts, dict) or any(
                 not isinstance(key, str) or not key or not isinstance(value, list) or any(
@@ -77,12 +90,28 @@ with (root / "database.lock").open("a") as lock:
     except (ValueError, AttributeError, KeyError) as error:
         raise ValueError("The shared database is damaged (%s). Restore it from a backup on the sync Mac." % error) from None
     action = request["action"]
+    if action == "write" and request.get("databaseId") is not None and (
+        state is None or request["databaseId"] != state.get("databaseId")
+    ):
+        raise ValueError("The shared database identity changed")
+    reconciliation = request.get("reconciliation")
+    check_receipt = request.get("checkReceipt")
+    for receipt in (reconciliation, check_receipt):
+        if receipt is not None and (not isinstance(receipt, dict) or any(
+            not isinstance(receipt.get(field), str) or not receipt[field]
+            for field in ("clientId", "id")
+        )):
+            raise ValueError("Invalid reconciliation identifier")
+    if received(state, reconciliation):
+        print(json.dumps(visible_state(state, None)))
+        sys.exit(0)
+    changed = False
     if action == "join":
         incoming = request["db"]
         validate(incoming)
         if state is None:
             state = {"version": 1, "revision": 0, "db": incoming}
-            save(state)
+            changed = True
         else:
             before = json.dumps(state["db"], sort_keys=True)
             groups = {group["id"]: group for group in state["db"]["groups"]}
@@ -96,22 +125,11 @@ with (root / "database.lock").open("a") as lock:
                     existing["links"].extend(link for link in group["links"] if link["id"] not in links)
             if json.dumps(state["db"], sort_keys=True) != before:
                 state["revision"] += 1
-                save(state)
+                changed = True
     elif action == "write":
         if state is None:
             raise ValueError("Sync database has not been initialized")
         validate(request["db"])
-        reconciliation = request.get("reconciliation")
-        if reconciliation is not None:
-            if not isinstance(reconciliation, dict) or any(
-                not isinstance(reconciliation.get(field), str) or not reconciliation[field]
-                for field in ("clientId", "id")
-            ):
-                raise ValueError("Invalid reconciliation identifier")
-            applied = state.get("reconciliations", {})
-            if reconciliation["id"] in applied.get(reconciliation["clientId"], []):
-                print(json.dumps(state))
-                sys.exit(0)
         if request["revision"] != state["revision"]:
             print(json.dumps({"conflict": True}))
             sys.exit(0)
@@ -119,14 +137,17 @@ with (root / "database.lock").open("a") as lock:
         if changed:
             state["db"] = request["db"]
             state["revision"] += 1
-        if reconciliation is not None:
-            # Other command runtimes may still be retrying an older operation.
-            state.setdefault("reconciliations", {}).setdefault(reconciliation["clientId"], []).append(reconciliation["id"])
-        if changed or reconciliation is not None:
-            save(state)
     elif action != "read":
         raise ValueError("Unknown sync action")
     if state is None:
         raise ValueError("Sync database has not been initialized")
-    print(json.dumps(state))
+    if "databaseId" not in state:
+        state["databaseId"] = str(uuid.uuid4())
+        changed = True
+    if reconciliation is not None and action in ("join", "write"):
+        state.setdefault("reconciliations", {}).setdefault(reconciliation["clientId"], []).append(reconciliation["id"])
+        changed = True
+    if changed:
+        save(state)
+    print(json.dumps(visible_state(state, check_receipt)))
 `;

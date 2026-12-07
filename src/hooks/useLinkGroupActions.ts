@@ -1,7 +1,7 @@
 import { Alert, confirmAlert, showToast, Toast } from "@raycast/api";
 import { randomUUID } from "node:crypto";
 
-import { useLinkDB } from "../lib/storage";
+import { replaceDB, useLinkDB } from "../lib/storage";
 import { ImportMode, mergeLinkDB, MergeResult } from "../lib/data-transfer";
 import type { Browser, LinkDB, LinkGroup, LinkItem } from "../lib/types";
 import { normalizeUrl, titleFromUrl } from "../lib/url-utils";
@@ -31,8 +31,12 @@ export function useLinkGroupActions() {
       ),
     };
 
+    if (mode === "replace") {
+      await replaceDB(imported, db);
+      return result;
+    }
     await updateDB((current) => {
-      result = mode === "merge" ? mergeLinkDB(current, imported) : result;
+      result = mergeLinkDB(current, imported);
       return result.db;
     });
 
@@ -159,17 +163,28 @@ export function useLinkGroupActions() {
   }
 
   async function updateGroup(
-    groupId: string,
-    title: string,
-    browser: Browser,
+    original: LinkGroup,
+    edits: { title?: string; browser?: Browser },
   ): Promise<boolean> {
     try {
       let updated = false;
       await updateDB((current) => {
         const nextGroups = current.groups.map((group) => {
-          if (group.id !== groupId) return group;
+          if (group.id !== original.id) return group;
+          if (
+            (edits.title !== undefined &&
+              group.title !== original.title &&
+              group.title !== edits.title) ||
+            (edits.browser !== undefined &&
+              (group.browser ?? "") !== (original.browser ?? "") &&
+              group.browser !== edits.browser)
+          ) {
+            throw new Error(
+              "This group changed while the form was open. Reopen the form to review it.",
+            );
+          }
           updated = true;
-          return { ...group, title, browser };
+          return { ...group, ...edits };
         });
         if (!updated) return current;
         return { ...current, groups: nextGroups };
@@ -239,6 +254,62 @@ export function useLinkGroupActions() {
       await showToast({
         style: Toast.Style.Failure,
         title: "Failed to add link",
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  }
+
+  async function editLink(
+    groupId: string,
+    original: LinkItem,
+    title: string,
+    url: string,
+  ) {
+    try {
+      const normalized = url === original.url ? url : normalizeUrl(url);
+      if (!normalized) throw new Error("Use a valid http(s) URL.");
+      await updateDB((current) => {
+        const group = current.groups.find(({ id }) => id === groupId);
+        const link = group?.links.find(({ id }) => id === original.id);
+        if (!group || !link) throw new Error("Link not found.");
+        const titleChanged = title !== original.title;
+        const urlChanged = normalized !== original.url;
+        if (
+          (titleChanged &&
+            link.title !== original.title &&
+            link.title !== title) ||
+          (urlChanged && link.url !== original.url && link.url !== normalized)
+        ) {
+          throw new Error(
+            "This link changed while the form was open. Reopen the form to review it.",
+          );
+        }
+        return {
+          ...current,
+          groups: current.groups.map((candidate) =>
+            candidate === group
+              ? {
+                  ...group,
+                  links: group.links.map((item) =>
+                    item === link
+                      ? {
+                          ...link,
+                          title: titleChanged ? title : link.title,
+                          url: urlChanged ? normalized : link.url,
+                        }
+                      : item,
+                  ),
+                }
+              : candidate,
+          ),
+        };
+      });
+      return true;
+    } catch (error) {
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Failed to edit link",
         message: error instanceof Error ? error.message : String(error),
       });
       return false;
@@ -332,7 +403,7 @@ export function useLinkGroupActions() {
     groupId: string,
     removeIds: string[],
     addUrls: string[],
-  ): Promise<{ removed: number; added: number }> {
+  ): Promise<{ removed: number; added: number } | undefined> {
     const removals = new Set(removeIds);
     const newLinks: LinkItem[] = addUrls.map((url) => ({
       id: randomUUID(),
@@ -366,7 +437,7 @@ export function useLinkGroupActions() {
           style: Toast.Style.Failure,
           title: "Group not found",
         });
-        return { removed: 0, added: 0 };
+        return undefined;
       }
 
       return { removed, added: newLinks.length };
@@ -376,7 +447,7 @@ export function useLinkGroupActions() {
         title: "Failed to edit links",
         message: error instanceof Error ? error.message : String(error),
       });
-      return { removed: 0, added: 0 };
+      return undefined;
     }
   }
 
@@ -392,6 +463,7 @@ export function useLinkGroupActions() {
     addLink,
     addLinks,
     deleteLink,
+    editLink,
     editLinks,
     getGroup,
     importData,

@@ -11,6 +11,10 @@ export default async function OpenLinkGroupCommand(
     props.launchType === LaunchType.Background
       ? await readCachedGroup(groupId)
       : undefined;
+  if (group === null) {
+    await showHUD("Group not found");
+    return;
+  }
   if (!group) {
     const { db, syncStatus } = await readDBWithSyncStatus();
     group = db.groups.find((group) => group.id === groupId);

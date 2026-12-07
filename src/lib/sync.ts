@@ -5,7 +5,13 @@ import { SYNC_SERVER } from "./sync-server";
 import type { LinkDB } from "./types";
 
 export type SyncConfig = { sshHost?: string; tailscalePath?: string };
-export type SyncState = { version: 1; revision: number; db: LinkDB };
+export type SyncState = {
+  version: 1;
+  revision: number;
+  databaseId: string;
+  db: LinkDB;
+  receiptId?: string;
+};
 export type SyncReconciliation = { clientId: string; id: string };
 
 export async function readSyncConfig(
@@ -46,11 +52,12 @@ function shellQuote(value: string) {
 export function requestSync(
   config: SyncConfig,
   request:
-    | { action: "read" }
-    | { action: "join"; db: LinkDB }
+    | { action: "read"; checkReceipt?: SyncReconciliation }
+    | { action: "join"; db: LinkDB; reconciliation?: SyncReconciliation }
     | {
         action: "write";
         revision: number;
+        databaseId?: string;
         db: LinkDB;
         reconciliation?: SyncReconciliation;
       },
@@ -92,6 +99,7 @@ export function requestSync(
             !("conflict" in response) &&
             (response.version !== 1 ||
               !Number.isInteger(response.revision) ||
+              typeof response.databaseId !== "string" ||
               !response.db)
           ) {
             throw new Error("Invalid response from the sync Mac.");

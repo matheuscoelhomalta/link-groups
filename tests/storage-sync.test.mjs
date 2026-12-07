@@ -122,8 +122,8 @@ async function mac(t, root, name, initial, options = {}) {
                 'with (root / "requests.log").open("a") as requests:\n    requests.write("request\\n")\nrequest = json.load(sys.stdin)',
               )
               .replace(
-                "\n    print(json.dumps(state))\n",
-                '\n    if request.get("reconciliation") and (root / "lose-response").exists():\n        (root / "lose-response").unlink()\n        sys.exit("simulated lost response")\n    print(json.dumps(state))\n',
+                "\n    print(json.dumps(visible_state(state, check_receipt)))\n",
+                '\n    if request.get("reconciliation") and (root / "lose-response").exists():\n        (root / "lose-response").unlink()\n        sys.exit("simulated lost response")\n    print(json.dumps(visible_state(state, check_receipt)))\n',
               ),
             loader: "ts",
           }));
@@ -171,6 +171,7 @@ test("the storage adapter synchronizes groups, links, concurrent edits and delet
     book.updateDB((current) => db(...current.groups, group("book-added"))),
     mini.updateDB((current) => db(...current.groups, group("mini-added"))),
   ]);
+  await Promise.all([book.readDB(), mini.readDB()]);
   assert.deepEqual(await book.readDB(), await mini.readDB());
   const backupFiles = readdirSync(join(book.supportPath, "backups"));
   assert.ok(backupFiles.length > 1);
@@ -208,6 +209,7 @@ test("the storage adapter synchronizes groups, links, concurrent edits and delet
       ),
     ),
   );
+  await mini.readDB();
   const observed = (await book.readDB()).groups.find(
     (g) => g.id === "book-added",
   );
@@ -216,14 +218,13 @@ test("the storage adapter synchronizes groups, links, concurrent edits and delet
   await book.updateDB((current) =>
     db(...current.groups.filter((g) => g.id !== "mini-added")),
   );
+  await book.readDB();
   assert.equal(
     (await mini.readDB()).groups.some((g) => g.id === "mini-added"),
     false,
   );
   assert.deepEqual(await book.readDB(), await mini.readDB());
-  await book.updateDB(() =>
-    book.parseImportedDB(JSON.stringify(originalBackup)),
-  );
+  await book.replaceDB(originalBackup, await book.readDB());
   assert.deepEqual(await mini.readDB(), originalBackup);
 });
 
@@ -240,10 +241,125 @@ test("overlapping automatic refreshes share one request instead of accumulating"
   const requests = readFileSync(join(root, "shared", "requests.log"), "utf8")
     .trim()
     .split("\n");
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 1);
 });
 
-test("a failed transport preserves cached data, reports the outage and rejects edits", async (t) => {
+test("a local edit survives a sync outage and a command restart", async (t) => {
+  const root = directory(t);
+  const initial = db(group("keep"));
+  const book = await mac(t, root, "bookOffline", initial);
+  await book.readDB();
+  book.transport.beforeSync = () => {
+    throw new Error("Simulated sync outage");
+  };
+
+  const edited = db(group("keep"), group("offline"));
+  await book.updateDB(() => edited);
+  const restarted = await mac(t, root, "restartOffline", initial, {
+    supportName: "bookOffline",
+    values: book.values,
+  });
+  restarted.transport.beforeSync = book.transport.beforeSync;
+  const result = await restarted.readDBWithSyncStatus();
+  assert.deepEqual(result.db, edited);
+  assert.equal(result.syncStatus?.pending, true);
+  assert.equal(result.syncStatus?.unavailable, true);
+
+  delete restarted.transport.beforeSync;
+  assert.equal(
+    (await restarted.readDBWithSyncStatus()).syncStatus?.pending,
+    false,
+  );
+  const otherMac = await mac(t, root, "otherOffline", initial);
+  assert.deepEqual(await otherMac.readDB(), edited);
+});
+
+test("an offline URL conflict is reviewable after restarting and preserves independent edits", async (t) => {
+  const root = directory(t);
+  const initial = db({
+    ...group("keep"),
+    links: [
+      { id: "link", title: "Original", url: "https://example.com/original" },
+    ],
+  });
+  const book = await mac(t, root, "conflictBook", initial);
+  const mini = await mac(t, root, "conflictMini", initial);
+  await book.readDB();
+  await mini.readDB();
+  const localURL = "https://example.com/local";
+  const sharedURL = "https://example.com/shared";
+  await book.updateDB(() =>
+    db(
+      {
+        ...initial.groups[0],
+        links: [{ ...initial.groups[0].links[0], url: localURL }],
+      },
+      group("local-addition"),
+    ),
+  );
+  await mini.updateDB(() =>
+    db({
+      ...initial.groups[0],
+      links: [
+        {
+          ...initial.groups[0].links[0],
+          title: "Remote title",
+          url: sharedURL,
+        },
+      ],
+    }),
+  );
+  await mini.readDB();
+
+  const blocked = await book.readDBWithSyncStatus();
+  assert.equal(blocked.syncStatus?.pending, true);
+  assert.deepEqual(blocked.syncStatus?.review?.conflicts, [
+    { field: "keep · Original · URL", local: localURL, shared: sharedURL },
+  ]);
+  assert.equal(blocked.db.groups[0].links[0].url, localURL);
+  assert.equal((await mini.readDB()).groups[0].links[0].url, sharedURL);
+  const restarted = await mac(t, root, "conflictRestart", initial, {
+    supportName: "conflictBook",
+    values: book.values,
+  });
+  const { syncStatus } = await restarted.readDBWithSyncStatus();
+  assert.deepEqual(syncStatus?.review, blocked.syncStatus.review);
+  await restarted.resolveSyncReview(syncStatus.review, true);
+  const shared = await mini.readDB();
+  assert.deepEqual(shared.groups[0].links, [
+    { id: "link", title: "Remote title", url: sharedURL },
+  ]);
+  assert.ok(shared.groups.some(({ id }) => id === "local-addition"));
+  const final = await restarted.readDBWithSyncStatus();
+  assert.equal(final.syncStatus?.review, undefined);
+  assert.equal(final.syncStatus?.pending, false);
+  assert.deepEqual(final.db, shared);
+});
+
+test("a shared replacement cannot erase changes made after its confirmed revision", async (t) => {
+  const root = directory(t);
+  const initial = db(group("keep"));
+  const book = await mac(t, root, "replaceBook", initial);
+  const mini = await mac(t, root, "replaceMini", initial);
+  await book.readDB();
+  await mini.readDB();
+  const remote = db(group("keep"), group("remote"));
+  book.transport.beforeSync = async (request) => {
+    if (request.action === "write") {
+      delete book.transport.beforeSync;
+      await mini.updateDB(() => remote);
+      await mini.readDB();
+    }
+  };
+  await assert.rejects(
+    book.replaceDB(db(group("replace")), initial),
+    /Shared groups changed/,
+  );
+  assert.deepEqual(await mini.readDB(), remote);
+  assert.deepEqual(await book.readDB(), remote);
+});
+
+test("a failed transport preserves cached data and reports the outage", async (t) => {
   const root = directory(t);
   const book = await mac(t, root, "offline", db(group("keep")));
   await book.readDB();
@@ -257,22 +373,15 @@ test("a failed transport preserves cached data, reports the outage and rejects e
       tailscalePath: "/nonexistent/link-groups-test",
     }),
   );
-  assert.deepEqual(await book.readDBWithSyncStatus(), {
-    db: db(group("keep")),
-    syncStatus: {
-      unavailable: true,
-      lastSuccess: Math.floor(Date.parse(lastSuccess) / 60_000) * 60_000,
-    },
-  });
+  const result = await book.readDBWithSyncStatus();
+  assert.deepEqual(result.db, db(group("keep")));
+  assert.equal(result.syncStatus?.unavailable, true);
+  assert.equal(result.syncStatus?.pending, false);
+  assert.equal(
+    result.syncStatus?.lastSuccess,
+    Math.floor(Date.parse(lastSuccess) / 60_000) * 60_000,
+  );
   assert.equal(book.toasts.at(-1).title, "Group sync unavailable");
-  await assert.rejects(
-    book.updateDB(() => db()),
-    /Unable to sync/,
-  );
-  assert.deepEqual(
-    JSON.parse(book.values.get("link-groups-db")),
-    db(group("keep")),
-  );
   writeFileSync(join(book.supportPath, "sync-config.json"), "{}");
   assert.deepEqual(await book.readDB(), db(group("keep")));
   await book.updateDB((current) => db(...current.groups, group("reconnected")));
@@ -351,6 +460,31 @@ test("a background Quicklink syncs when its group is missing locally", async (t)
   ]);
 });
 
+test("a background Quicklink respects a pending local deletion without contacting the host", async (t) => {
+  const root = directory(t);
+  const initial = db({
+    ...group("keep"),
+    links: [{ id: "link", title: "Local link", url: "https://example.com" }],
+  });
+  const book = await mac(t, root, "deletedBook", initial);
+  await book.readDB();
+  await book.updateDB(() => db());
+  const quicklink = await mac(t, root, "deletedQuicklink", initial, {
+    supportName: "deletedBook",
+    values: book.values,
+    background: true,
+  });
+  let calls = 0;
+  quicklink.transport.beforeSync = () => calls++;
+  await quicklink.default({
+    arguments: { groupId: "keep" },
+    launchType: LaunchType.Background,
+  });
+  assert.equal(calls, 0);
+  assert.deepEqual(quicklink.opened, []);
+  assert.deepEqual(quicklink.huds, ["Group not found"]);
+});
+
 test("a corrupt shared database cannot erase the local cache", async (t) => {
   const root = directory(t);
   const book = await mac(t, root, "corruption", db(group("keep")));
@@ -359,10 +493,12 @@ test("a corrupt shared database cannot erase the local cache", async (t) => {
   assert.deepEqual(await book.readDB(), db(group("keep")));
   assert.match(book.toasts.at(-1).message, /shared database is damaged/);
   assert.doesNotMatch(book.toasts.at(-1).message, /Traceback/);
-  await assert.rejects(book.updateDB(() => db()));
-  assert.deepEqual(
-    JSON.parse(book.values.get("link-groups-db")),
-    db(group("keep")),
+  const edited = db(group("keep"), group("pending"));
+  await book.updateDB(() => edited);
+  assert.deepEqual(await book.readDB(), edited);
+  assert.equal(
+    readFileSync(join(root, "shared", "database.json"), "utf8"),
+    "broken",
   );
 });
 
@@ -376,6 +512,7 @@ test("edits made while sync is switched off are merged when it is restored", asy
   rmSync(config);
   await book.updateDB((current) => db(...current.groups, group("offline")));
   await mini.updateDB((current) => db(...current.groups, group("remote")));
+  await mini.readDB();
   writeFileSync(config, "{}");
   assert.deepEqual((await book.readDB()).groups.map((g) => g.id).sort(), [
     "offline",
@@ -407,6 +544,7 @@ test("equivalent transport settings preserve pending offline edits", async (t) =
   rmSync(config);
   await book.updateDB(() => db({ ...group("keep"), title: "Offline title" }));
   await mini.updateDB((current) => db(group("remote"), ...current.groups));
+  await mini.readDB();
   writeFileSync(
     config,
     JSON.stringify({ tailscalePath: "/usr/local/bin/tailscale" }),
@@ -419,33 +557,28 @@ test("equivalent transport settings preserve pending offline edits", async (t) =
   assert.deepEqual(await mini.readDB(), expected);
 });
 
-test("changing the sync target archives pending edits before joining", async (t) => {
+test("a replaced shared database cannot receive another database's pending edits", async (t) => {
   const root = directory(t);
   const initial = db(group("keep"), group("remove"));
   const book = await mac(t, root, "book", initial);
   await book.readDB();
-  const config = join(book.supportPath, "sync-config.json");
-  rmSync(config);
   const cached = db({ ...group("keep"), title: "Offline title" });
   await book.updateDB(() => cached);
-  // Model an installation previously joined to an SSH target, now using local sync.
-  book.values.set(
-    "link-groups-sync-joined",
-    JSON.stringify({ sshHost: "previous-sync-mac" }),
-  );
-  writeFileSync(config, "{}");
-  assert.deepEqual(await book.readDB(), initial);
-  assert.equal(book.toasts.at(-1).title, "Sync target changed");
-  const backup = readdirSync(join(book.supportPath, "backups")).find((name) =>
-    name.startsWith("offline-recovery-"),
-  );
-  assert.ok(backup);
-  assert.deepEqual(
-    book.parseImportedDB(
-      readFileSync(join(book.supportPath, "backups", backup), "utf8"),
-    ),
-    cached,
-  );
+  const file = join(root, "shared", "database.json");
+  const oldState = readFileSync(file, "utf8");
+  const changed = {
+    ...JSON.parse(oldState),
+    databaseId: "different",
+    db: db(group("elsewhere")),
+  };
+  writeFileSync(file, JSON.stringify(changed));
+  const blocked = await book.readDBWithSyncStatus();
+  assert.deepEqual(blocked.db, cached);
+  assert.equal(blocked.syncStatus?.pending, true);
+  assert.match(blocked.syncStatus?.issue, /sync database changed/);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), changed);
+  writeFileSync(file, oldState);
+  assert.deepEqual(await book.readDB(), cached);
 });
 
 test("restoring sync applies offline edits without resurrecting remote deletions", async (t) => {
@@ -507,6 +640,7 @@ test("restoring sync applies offline edits without resurrecting remote deletions
         ),
     ),
   );
+  await mini.readDB();
   const expected = db(
     group("remote"),
     group("offline"),
@@ -540,19 +674,29 @@ test("restoring sync applies offline edits without resurrecting remote deletions
   await mini.updateDB((current) =>
     db(...current.groups.filter((g) => g.id !== "offline")),
   );
+  await mini.readDB();
   assert.ok(!(await book.readDB()).groups.some((g) => g.id === "offline"));
 });
 
-test("cache corruption cannot publish automatic recovery as shared deletions", async (t) => {
+test("legacy cache corruption cannot publish automatic recovery as shared deletions", async (t) => {
   for (const damage of ["both", "backup", "partial", "missing"]) {
     await t.test(damage, async (t) => {
       const root = directory(t);
       const initial = db(group("keep"), group("also-keep"));
-      const book = await mac(t, root, "book", initial);
-      await book.readDB();
-      const config = join(book.supportPath, "sync-config.json");
-      rmSync(config);
-      await book.updateDB((current) => db(...current.groups, group("offline")));
+      const seed = await mac(t, root, "seed", initial);
+      await seed.readDB();
+      const values = new Map([
+        ["link-groups-sync-joined", "{}"],
+        ["link-groups-db-backup", JSON.stringify(initial)],
+        [
+          "link-groups-sync-offline-base",
+          JSON.stringify({
+            db: initial,
+            reconciliation: { clientId: "book", id: "offline" },
+          }),
+        ],
+      ]);
+      const book = await mac(t, root, "book", initial, { values });
       book.values.set("link-groups-db", "broken");
       if (damage === "both") book.values.set("link-groups-db-backup", "broken");
       if (damage === "partial")
@@ -561,7 +705,6 @@ test("cache corruption cannot publish automatic recovery as shared deletions", a
           JSON.stringify(db({ id: "keep", links: [] })),
         );
       if (damage === "missing") book.values.delete("link-groups-db");
-      writeFileSync(config, "{}");
       assert.deepEqual(await book.readDB(), initial);
       assert.deepEqual(
         JSON.parse(readFileSync(join(root, "shared", "database.json"), "utf8"))
@@ -590,6 +733,7 @@ test("a lost reconciliation response cannot replay acknowledged edits over later
     ["offline", "keep"],
   );
   await mini.updateDB(() => db({ ...group("keep"), title: "Remote title" }));
+  await mini.readDB();
   // More local work after the unknown outcome must be sent as a new operation.
   rmSync(config);
   await book.updateDB(() => db(group("later"), ...cached.groups));
@@ -602,19 +746,55 @@ test("a lost reconciliation response cannot replay acknowledged edits over later
   assert.deepEqual(await mini.readDB(), expected);
 });
 
+test("a migrated legacy batch keeps its receipt when newer edits are pending", async (t) => {
+  const root = directory(t);
+  const initial = db(group("keep"));
+  const seed = await mac(t, root, "legacySeed", initial);
+  await seed.readDB();
+  const file = join(root, "shared", "database.json");
+  const remote = {
+    ...JSON.parse(readFileSync(file, "utf8")),
+    revision: 2,
+    reconciliations: { legacyClient: ["legacyReceipt"] },
+    db: db({ ...group("keep"), title: "Latest shared title" }),
+  };
+  writeFileSync(file, JSON.stringify(remote));
+  const acknowledged = db(group("keep"), group("acknowledged-and-deleted"));
+  const local = db(...acknowledged.groups, group("newer-local"));
+  const book = await mac(t, root, "legacyBook", local, {
+    values: new Map([
+      ["link-groups-db", JSON.stringify(local)],
+      ["link-groups-sync-joined", "{}"],
+      [
+        "link-groups-sync-offline-base",
+        JSON.stringify({
+          db: initial,
+          local: acknowledged,
+          reconciliation: { clientId: "legacyClient", id: "legacyReceipt" },
+        }),
+      ],
+    ]),
+  });
+  const expected = db(...remote.db.groups, group("newer-local"));
+  assert.deepEqual(await book.readDB(), expected);
+  assert.deepEqual(await seed.readDB(), expected);
+});
+
 test("corrupt offline metadata is archived and cannot block sync or recovery imports", async (t) => {
   for (const damage of ["{broken", "null", '{"db":{},"reconciliation":{}}']) {
     await t.test(damage, async (t) => {
       const root = directory(t);
       const initial = db(group("keep"));
-      const book = await mac(t, root, "book", initial);
-      await book.readDB();
-      const config = join(book.supportPath, "sync-config.json");
-      rmSync(config);
+      const seed = await mac(t, root, "seed", initial);
+      await seed.readDB();
       const cached = db(group("offline"), group("keep"));
-      await book.updateDB(() => cached);
-      book.values.set("link-groups-sync-offline-base", damage);
-      writeFileSync(config, "{}");
+      const book = await mac(t, root, "book", cached, {
+        values: new Map([
+          ["link-groups-db", JSON.stringify(cached)],
+          ["link-groups-sync-joined", "{}"],
+          ["link-groups-sync-offline-base", damage],
+        ]),
+      });
       assert.deepEqual(await book.readDB(), initial);
       const backup = readdirSync(join(book.supportPath, "backups")).find(
         (name) => name.startsWith("offline-recovery-"),
@@ -677,12 +857,25 @@ test(
       quicklinkRequests++;
     };
     const waiting = quicklink.readDB();
+    await quicklink.updateDB((current) =>
+      db(...current.groups, group("during-sync")),
+    );
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(quicklinkRequests, 0);
     release();
     assert.equal((await delayed).groups[0].title, "offline-2");
-    assert.equal((await waiting).groups[0].title, "offline-2");
-    await mini.updateDB(() => db({ ...group("keep"), title: "remote-3" }));
+    assert.deepEqual(
+      (await waiting).groups.map(({ id }) => id),
+      ["keep", "during-sync"],
+    );
+    await mini.readDB();
+    await mini.updateDB((current) =>
+      db(
+        { ...current.groups[0], title: "remote-3" },
+        ...current.groups.slice(1),
+      ),
+    );
+    await mini.readDB();
     assert.equal((await book.readDB()).groups[0].title, "remote-3");
     assert.equal((await mini.readDB()).groups[0].title, "remote-3");
     await assert.rejects(

@@ -7,8 +7,15 @@ import { useLinkGroupActions } from "./hooks/useLinkGroupActions";
 import { openAllUrls } from "./lib/openAll";
 
 export default function GroupLinks(props: { groupId: string }) {
-  const { isLoading, addLink, addLinks, deleteLink, editLinks, getGroup } =
-    useLinkGroupActions();
+  const {
+    isLoading,
+    addLink,
+    addLinks,
+    deleteLink,
+    editLink,
+    editLinks,
+    getGroup,
+  } = useLinkGroupActions();
   const group = getGroup(props.groupId);
 
   if (!group) {
@@ -43,7 +50,7 @@ export default function GroupLinks(props: { groupId: string }) {
             <Action.Push
               title="Add Link"
               icon={Icon.Plus}
-              target={<AddLinkForm onCreate={handleAddLink} />}
+              target={<AddLinkForm onSave={handleAddLink} />}
             />
             <Action.Push
               title="Bulk Import Urls"
@@ -85,13 +92,25 @@ export default function GroupLinks(props: { groupId: string }) {
                   title="Add Link"
                   icon={Icon.Plus}
                   shortcut={{ modifiers: ["cmd"], key: "n" }}
-                  target={<AddLinkForm onCreate={handleAddLink} />}
+                  target={<AddLinkForm onSave={handleAddLink} />}
                 />
                 <Action.Push
                   title="Bulk Import Urls"
                   icon={Icon.Document}
                   shortcut={{ modifiers: ["cmd", "shift"], key: "i" }}
                   target={<BulkImportForm onImport={handleAddLinks} />}
+                />
+                <Action.Push
+                  title="Edit Link"
+                  icon={Icon.Pencil}
+                  target={
+                    <AddLinkForm
+                      link={link}
+                      onSave={(title, url) =>
+                        editLink(group.id, link, title, url)
+                      }
+                    />
+                  }
                 />
                 <Action.Push
                   title="Edit Links"

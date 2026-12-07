@@ -15,6 +15,7 @@ test("bulk edit removes snapshot IDs and preserves links across concurrent delet
     groups: [{ id: "group", title: "Group", links: original }],
   };
   let retry;
+  let saveError;
   let submissions = [];
   let pops = 0;
   const toasts = [];
@@ -32,6 +33,7 @@ test("bulk edit removes snapshot IDs and preserves links across concurrent delet
       db: current,
       isLoading: false,
       updateDB: async (updater) => {
+        if (saveError) throw saveError;
         if (retry) {
           updater(current);
           current = retry;
@@ -70,7 +72,7 @@ test("bulk edit removes snapshot IDs and preserves links across concurrent delet
             contents:
               args.path === "react/jsx-runtime"
                 ? "export const jsx = (type, props) => ({ type, props }); export const jsxs = jsx;"
-                : "export const {Action, ActionPanel, Form, Toast, showToast, useNavigation, useLinkDB, Alert, confirmAlert} = globalThis.linkGroupsEditTest;",
+                : "export const {Action, ActionPanel, Form, Toast, showToast, useNavigation, replaceDB, useLinkDB, Alert, confirmAlert} = globalThis.linkGroupsEditTest;",
           }));
         },
       },
@@ -116,4 +118,35 @@ test("bulk edit removes snapshot IDs and preserves links across concurrent delet
   assert.equal(submissions.length, 1);
   assert.equal(pops, 1);
   assert.equal(toasts.at(-1).style, "failure");
+  saveError = new Error("Local disk is full");
+  await submit({ urls: "https://example.org/replacement" });
+  assert.equal(pops, 1);
+  assert.equal(toasts.at(-1).title, "Failed to edit links");
+  assert.equal(toasts.at(-1).message, "Local disk is full");
+
+  saveError = undefined;
+  current = { ...current, groups: [{ ...current.groups[0], links: original }] };
+  assert.equal(
+    await actions.editLink(
+      "group",
+      original[1],
+      "b",
+      "https://example.org/updated",
+    ),
+    true,
+  );
+  assert.deepEqual(current.groups[0].links, [
+    original[0],
+    { ...original[1], url: "https://example.org/updated" },
+  ]);
+  assert.equal(
+    await actions.editLink(
+      "group",
+      original[1],
+      "b",
+      "https://example.org/stale-edit",
+    ),
+    false,
+  );
+  assert.equal(current.groups[0].links[1].url, "https://example.org/updated");
 });
