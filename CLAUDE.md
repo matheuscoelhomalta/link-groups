@@ -14,6 +14,7 @@ This is a Raycast extension called "Link Groups" that allows users to organize l
 - `npm run fix-lint` - Auto-fix linting issues (runs `ray lint --fix`)
 - `npm run build` - Build the extension (runs `ray build`)
 - `npm run publish` - Publish to Raycast Store (runs `npx @raycast/api@latest publish`)
+- `node scripts/link-groups.mjs <command>` - Manage groups from the terminal through the shared sync database (`help` lists commands; `--dry-run` previews writes). Logic lives in `src/lib/cli.ts`; it requires `sync-config.json` because Raycast's LocalStorage is unreachable outside Raycast
 
 ### Testing
 Run `npm test` for the sync server and storage integration tests, including concurrent writes, backups, recovery, and offline behavior. Verify UI changes manually through Raycast's development mode.

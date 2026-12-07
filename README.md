@@ -60,4 +60,6 @@ Shared writes are revision-checked and recorded with a receipt so retries can re
 
 Each installation saves every successfully received revision as a private JSON file in its support directory's `backups` folder. The sync Mac also archives the previous shared revision before changing the database. These files can be restored through **Import Data → Link Groups Backup**; use merge to recover missing items or replace to restore the whole snapshot. Snapshots are retained without automatic deletion. This protects versions observed by the other Mac if the sync Mac's disk fails; changes never received by another Mac still depend on a separate machine backup.
 
+With sync configured, `node scripts/link-groups.mjs` manages groups from the terminal: run it with `help` to list its commands, and add `--dry-run` to preview a change. It reads and writes the shared database through the same revision-checked sync requests, so each Mac picks up the change at its next sync. It cannot reach groups kept only in Raycast's local storage.
+
 Run `npm test` for the sync server and storage integration checks.
