@@ -1,5 +1,5 @@
-import { LaunchProps, showHUD } from "@raycast/api";
-import { readDB } from "./lib/storage";
+import { LaunchProps, LaunchType, showHUD } from "@raycast/api";
+import { readCachedGroup, readDBWithSyncStatus } from "./lib/storage";
 import { openAllUrls } from "./lib/openAll";
 
 export default async function OpenLinkGroupCommand(
@@ -7,12 +7,21 @@ export default async function OpenLinkGroupCommand(
 ) {
   const { groupId } = props.arguments;
 
-  const db = await readDB();
-  const group = db.groups.find((g) => g.id === groupId);
-
+  let group =
+    props.launchType === LaunchType.Background
+      ? await readCachedGroup(groupId)
+      : undefined;
   if (!group) {
-    await showHUD("Group not found");
-    return;
+    const { db, syncStatus } = await readDBWithSyncStatus();
+    group = db.groups.find((group) => group.id === groupId);
+    if (!group) {
+      await showHUD(
+        syncStatus?.unavailable
+          ? "Group unavailable. Sync failed."
+          : "Group not found",
+      );
+      return;
+    }
   }
 
   if (group.links.length === 0) {

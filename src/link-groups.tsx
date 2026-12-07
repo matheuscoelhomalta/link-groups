@@ -14,6 +14,7 @@ export default function LinkGroupsCommand() {
   const {
     groups,
     isLoading,
+    syncStatus,
     addGroup,
     deleteGroup,
     updateGroup,
@@ -22,8 +23,28 @@ export default function LinkGroupsCommand() {
     importData,
   } = useLinkGroupActions();
 
+  const lastSuccess = syncStatus?.lastSuccess;
+  const lastSync =
+    lastSuccess === undefined
+      ? undefined
+      : `Last synced ${new Date(lastSuccess).toLocaleString(undefined, {
+          dateStyle: "medium",
+          timeStyle: "short",
+        })}`;
+  const navigationTitle = [
+    "Link Groups",
+    syncStatus?.unavailable ? "Sync unavailable" : undefined,
+    lastSync,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
   return (
-    <List isLoading={isLoading} searchBarPlaceholder="Search groups…">
+    <List
+      isLoading={isLoading}
+      navigationTitle={navigationTitle}
+      searchBarPlaceholder="Search groups…"
+    >
       <List.EmptyView
         title="No groups yet"
         description="Create a group, then add links inside it."

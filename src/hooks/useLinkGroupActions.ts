@@ -12,7 +12,7 @@ export type AddLinksResult = {
 };
 
 export function useLinkGroupActions() {
-  const { db, updateDB, isLoading } = useLinkDB();
+  const { db, updateDB, isLoading, syncStatus } = useLinkDB();
 
   function getGroup(groupId: string): LinkGroup | undefined {
     return db.groups.find((group) => group.id === groupId);
@@ -383,6 +383,7 @@ export function useLinkGroupActions() {
   return {
     db,
     isLoading,
+    syncStatus,
     groups: db.groups,
     addGroup,
     deleteGroup,

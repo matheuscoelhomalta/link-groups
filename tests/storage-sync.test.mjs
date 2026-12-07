@@ -16,6 +16,7 @@ import { build } from "esbuild";
 const require = createRequire(import.meta.url);
 const group = (id) => ({ id, title: id, browser: "", links: [] });
 const db = (...groups) => ({ version: 1, groups });
+const LaunchType = { UserInitiated: "userInitiated", Background: "background" };
 
 async function mac(t, root, name, initial, options = {}) {
   const supportPath = join(root, options.supportName ?? name);
@@ -25,12 +26,18 @@ async function mac(t, root, name, initial, options = {}) {
     options.values ?? new Map([["link-groups-db", JSON.stringify(initial)]]);
   const transport = {};
   const toasts = [];
+  const opened = [];
+  const huds = [];
   const intervals = new Set();
   const cleanups = [];
   const key = "linkGroupsTest" + name;
+  const launchType = options.background
+    ? LaunchType.Background
+    : LaunchType.UserInitiated;
   globalThis[key] = {
     transport,
-    environment: { supportPath },
+    environment: { supportPath, launchType },
+    LaunchType,
     LocalStorage: {
       getItem: async (key) => values.get(key),
       setItem: async (key, value) => {
@@ -42,7 +49,18 @@ async function mac(t, root, name, initial, options = {}) {
     },
     Toast: { Style: { Failure: "failure" } },
     showToast: async (toast) => {
+      if (launchType === LaunchType.Background) {
+        throw new Error(
+          "Toast API is not available when command is launched in background",
+        );
+      }
       toasts.push(toast);
+    },
+    open: async (url, browser) => {
+      opened.push({ url, browser });
+    },
+    showHUD: async (title) => {
+      huds.push(title);
     },
     useEffect: (effect) => {
       cleanups.push(effect());
@@ -62,7 +80,11 @@ async function mac(t, root, name, initial, options = {}) {
   });
   const output = join(root, name + ".cjs");
   await build({
-    entryPoints: [resolve("src/lib/storage.ts")],
+    entryPoints: [
+      resolve(
+        options.background ? "src/open-link-group.ts" : "src/lib/storage.ts",
+      ),
+    ],
     outfile: output,
     bundle: true,
     platform: "node",
@@ -80,7 +102,7 @@ async function mac(t, root, name, initial, options = {}) {
             namespace: "test",
           }));
           build.onLoad({ filter: /.*/, namespace: "test" }, () => ({
-            contents: `const mock = globalThis[${JSON.stringify(key)}]; export const {environment, LocalStorage, Toast, showToast} = mock;`,
+            contents: `const mock = globalThis[${JSON.stringify(key)}]; export const {environment, LaunchType, LocalStorage, Toast, showToast, open, showHUD} = mock;`,
           }));
           build.onResolve({ filter: /^react$/ }, () => ({
             path: "react",
@@ -125,6 +147,8 @@ async function mac(t, root, name, initial, options = {}) {
     ...require(output),
     values,
     toasts,
+    opened,
+    huds,
     supportPath,
     intervals,
     transport,
@@ -223,6 +247,9 @@ test("a failed transport preserves cached data, reports the outage and rejects e
   const root = directory(t);
   const book = await mac(t, root, "offline", db(group("keep")));
   await book.readDB();
+  const { lastSuccess } = JSON.parse(
+    readFileSync(join(book.supportPath, "sync-status.json"), "utf8"),
+  );
   writeFileSync(
     join(book.supportPath, "sync-config.json"),
     JSON.stringify({
@@ -230,7 +257,13 @@ test("a failed transport preserves cached data, reports the outage and rejects e
       tailscalePath: "/nonexistent/link-groups-test",
     }),
   );
-  assert.deepEqual(await book.readDB(), db(group("keep")));
+  assert.deepEqual(await book.readDBWithSyncStatus(), {
+    db: db(group("keep")),
+    syncStatus: {
+      unavailable: true,
+      lastSuccess: Math.floor(Date.parse(lastSuccess) / 60_000) * 60_000,
+    },
+  });
   assert.equal(book.toasts.at(-1).title, "Group sync unavailable");
   await assert.rejects(
     book.updateDB(() => db()),
@@ -247,6 +280,75 @@ test("a failed transport preserves cached data, reports the outage and rejects e
     await book.readDB(),
     db(group("keep"), group("reconnected")),
   );
+});
+
+test("a background Quicklink opens cached links in saved order without syncing", async (t) => {
+  const root = directory(t);
+  const urls = ["https://example.com/z", "https://example.com/a"];
+  const browser = "com.apple.Safari";
+  const cachedGroup = {
+    ...group("cached"),
+    browser,
+    links: urls.map((url) => ({ id: url, title: url, url })),
+  };
+  const quicklink = await mac(t, root, "background", db(cachedGroup), {
+    background: true,
+  });
+  let syncAttempts = 0;
+  quicklink.transport.beforeSync = () => {
+    syncAttempts++;
+    throw new Error("Simulated sync outage");
+  };
+
+  await quicklink.default({
+    arguments: { groupId: cachedGroup.id },
+    launchType: LaunchType.Background,
+  });
+
+  assert.equal(syncAttempts, 0);
+  assert.deepEqual(
+    quicklink.opened,
+    urls.map((url) => ({ url, browser })),
+  );
+  assert.deepEqual(quicklink.huds, ["Opened 2 links"]);
+});
+
+test("a background Quicklink syncs when its group is missing locally", async (t) => {
+  const root = directory(t);
+  const url = "https://example.com/remote";
+  const remoteGroup = {
+    ...group("remote"),
+    links: [{ id: "link", title: "Remote link", url }],
+  };
+  const otherMac = await mac(t, root, "remote", db(remoteGroup));
+  await otherMac.readDB();
+  const quicklink = await mac(t, root, "background", db(), {
+    background: true,
+  });
+  const props = {
+    arguments: { groupId: remoteGroup.id },
+    launchType: LaunchType.Background,
+  };
+
+  quicklink.transport.beforeSync = () => {
+    throw new Error("Simulated sync outage");
+  };
+  await quicklink.default(props);
+  assert.deepEqual(quicklink.opened, []);
+  assert.deepEqual(quicklink.huds, ["Group unavailable. Sync failed."]);
+
+  delete quicklink.transport.beforeSync;
+  await quicklink.default(props);
+  assert.deepEqual(quicklink.opened, [{ url, browser: undefined }]);
+  await quicklink.default({
+    ...props,
+    arguments: { groupId: "missing" },
+  });
+  assert.deepEqual(quicklink.huds, [
+    "Group unavailable. Sync failed.",
+    "Opened 1 link",
+    "Group not found",
+  ]);
 });
 
 test("a corrupt shared database cannot erase the local cache", async (t) => {

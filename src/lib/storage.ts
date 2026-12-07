@@ -1,8 +1,14 @@
-import { environment, LocalStorage, showToast, Toast } from "@raycast/api";
+import {
+  environment,
+  LaunchType,
+  LocalStorage,
+  showToast,
+  Toast,
+} from "@raycast/api";
 import { useEffect, useState } from "react";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Browser, LinkDB, LinkGroup, LinkItem } from "./types";
 import { BROWSER_OPTIONS } from "./types";
@@ -17,6 +23,7 @@ import {
 
 const STORAGE_KEY = "link-groups-db";
 const BACKUP_STORAGE_KEY = "link-groups-db-backup";
+const SYNC_STATUS_FILENAME = "sync-status.json";
 
 const CURRENT_DB_VERSION = 1;
 const DEFAULT_DB: LinkDB = { version: CURRENT_DB_VERSION, groups: [] };
@@ -24,8 +31,15 @@ const DEFAULT_DB_RAW = JSON.stringify(DEFAULT_DB);
 
 const VALID_BROWSERS = new Set(BROWSER_OPTIONS.map((option) => option.value));
 
+type SyncStatus = { unavailable: boolean; lastSuccess?: number };
+
 let liveDb: LinkDB = DEFAULT_DB;
-const dbListeners = new Set<(db: LinkDB) => void>();
+let liveSyncStatus: SyncStatus | undefined;
+const dbListeners = new Set<() => void>();
+
+function notifyDBListeners() {
+  for (const listener of dbListeners) listener();
+}
 
 function setLiveDb(next: LinkDB) {
   // Every refresh parses a fresh object; notifying on identical content would
@@ -33,9 +47,17 @@ function setLiveDb(next: LinkDB) {
   if (liveDb === next || JSON.stringify(liveDb) === JSON.stringify(next))
     return;
   liveDb = next;
-  for (const listener of dbListeners) {
-    listener(next);
-  }
+  notifyDBListeners();
+}
+
+function setLiveSyncStatus(next: SyncStatus | undefined) {
+  if (
+    liveSyncStatus?.unavailable === next?.unavailable &&
+    liveSyncStatus?.lastSuccess === next?.lastSuccess
+  )
+    return;
+  liveSyncStatus = next;
+  notifyDBListeners();
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -141,7 +163,6 @@ export function parseImportedDB(raw: string): LinkDB {
 let databaseQueue: Promise<unknown> = Promise.resolve();
 let refreshTimer: ReturnType<typeof setInterval> | undefined;
 let pendingRefresh: Promise<unknown> | undefined;
-let syncUnavailable = false;
 const SYNC_JOINED_KEY = "link-groups-sync-joined";
 const SYNC_OFFLINE_BASE_KEY = "link-groups-sync-offline-base";
 const SYNC_CLIENT_KEY = "link-groups-sync-client";
@@ -304,7 +325,7 @@ async function loadSyncState(
           ...response,
           db: parseImportedDB(JSON.stringify(response.db)),
         };
-        await recordSyncStatus(current);
+        await archiveDB(current.db, `revision-${current.revision}`);
         const result = await requestSync(config, {
           action: "write",
           revision: current.revision,
@@ -351,7 +372,6 @@ async function loadSyncState(
   if (joined !== identity)
     await LocalStorage.setItem(SYNC_JOINED_KEY, identity);
   await recordSyncStatus(state);
-  syncUnavailable = false;
   return state;
 }
 
@@ -374,10 +394,11 @@ async function archiveDB(db: LinkDB, prefix: string) {
 
 async function recordSyncStatus(state: SyncState) {
   const { hash } = await archiveDB(state.db, `revision-${state.revision}`);
+  const lastSuccess = new Date();
   await writeFile(
-    join(environment.supportPath, "sync-status.json"),
+    join(environment.supportPath, SYNC_STATUS_FILENAME),
     JSON.stringify({
-      lastSuccess: new Date().toISOString(),
+      lastSuccess: lastSuccess.toISOString(),
       revision: state.revision,
       groups: state.db.groups.length,
       links: state.db.groups.reduce(
@@ -388,6 +409,27 @@ async function recordSyncStatus(state: SyncState) {
     }),
     { mode: 0o600 },
   );
+  setLiveSyncStatus({
+    unavailable: false,
+    lastSuccess: Math.floor(lastSuccess.getTime() / 60_000) * 60_000,
+  });
+}
+
+async function readLastSync(): Promise<number | undefined> {
+  try {
+    const raw = await readFile(
+      join(environment.supportPath, SYNC_STATUS_FILENAME),
+      "utf8",
+    );
+    const status: unknown = JSON.parse(raw);
+    if (isRecord(status) && typeof status.lastSuccess === "string") {
+      const timestamp = Date.parse(status.lastSuccess);
+      if (Number.isFinite(timestamp))
+        return Math.floor(timestamp / 60_000) * 60_000;
+    }
+  } catch {
+    // A missing or damaged status file should not prevent using cached groups.
+  }
 }
 
 function refreshDB() {
@@ -409,12 +451,17 @@ function refreshDB() {
 
 export function useLinkDB() {
   const [db, setDb] = useState(liveDb);
+  const [syncStatus, setSyncStatus] = useState(liveSyncStatus);
   const [isLoading, setIsLoading] = useState(true);
   useEffect(() => {
     let cancelled = false;
-    dbListeners.add(setDb);
+    function onDatabaseChange() {
+      setDb(liveDb);
+      setSyncStatus(liveSyncStatus);
+    }
+    dbListeners.add(onDatabaseChange);
     // Catch up on a change published between render and subscription.
-    setDb(liveDb);
+    onDatabaseChange();
     void refreshDB().finally(() => {
       if (!cancelled) setIsLoading(false);
     });
@@ -425,14 +472,14 @@ export function useLinkDB() {
     }
     return () => {
       cancelled = true;
-      dbListeners.delete(setDb);
+      dbListeners.delete(onDatabaseChange);
       if (dbListeners.size === 0) {
         clearInterval(refreshTimer);
         refreshTimer = undefined;
       }
     };
   }, []);
-  return { db, updateDB, isLoading };
+  return { db, updateDB, isLoading, syncStatus };
 }
 
 export function updateDB(updater: (current: LinkDB) => LinkDB): Promise<void> {
@@ -481,25 +528,52 @@ export function updateDB(updater: (current: LinkDB) => LinkDB): Promise<void> {
   });
 }
 
-export function readDB(): Promise<LinkDB> {
+export async function readCachedGroup(
+  groupId: string,
+): Promise<LinkGroup | undefined> {
+  // The saved snapshot is one value. Reading it need not wait for sync's lock.
+  const raw = await LocalStorage.getItem<string>(STORAGE_KEY);
+  return parseDB(raw).db.groups.find((group) => group.id === groupId);
+}
+
+export async function readDB(): Promise<LinkDB> {
+  return (await readDBWithSyncStatus()).db;
+}
+
+export function readDBWithSyncStatus(): Promise<{
+  db: LinkDB;
+  syncStatus?: SyncStatus;
+}> {
   return enqueue(async () => {
     const localDB = await readLocalDB();
     // Show cached groups right away; the sync round trip can take seconds.
     setLiveDb(localDB);
     try {
       const config = await readSyncConfig(environment.supportPath);
-      if (config) return (await loadSyncState(config, localDB)).db;
+      if (config) {
+        const state = await loadSyncState(config, localDB);
+        return { db: state.db, syncStatus: liveSyncStatus };
+      }
     } catch (error) {
-      if (!syncUnavailable) {
-        syncUnavailable = true;
+      const notify =
+        !liveSyncStatus?.unavailable &&
+        environment.launchType !== LaunchType.Background;
+      const syncStatus = {
+        unavailable: true,
+        lastSuccess: await readLastSync(),
+      };
+      setLiveSyncStatus(syncStatus);
+      if (notify) {
         await showToast({
           style: Toast.Style.Failure,
           title: "Group sync unavailable",
           message: `Showing cached groups. ${error instanceof Error ? error.message : String(error)}`,
         });
       }
+      return { db: localDB, syncStatus };
     }
-    return localDB;
+    setLiveSyncStatus(undefined);
+    return { db: localDB };
   });
 }
 
