@@ -17,7 +17,9 @@ registerHooks({
   },
 });
 
-const { main } = await import(new URL("../src/lib/cli.ts", import.meta.url));
+const { main, formatError } = await import(
+  new URL("../src/lib/cli.ts", import.meta.url)
+);
 
 try {
   const result = await main(process.argv.slice(2));
@@ -25,6 +27,6 @@ try {
     typeof result === "string" ? result : JSON.stringify(result, null, 2),
   );
 } catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
+  console.error(formatError(error));
   process.exitCode = 1;
 }

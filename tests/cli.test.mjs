@@ -49,13 +49,18 @@ function fixture(t) {
     }),
   );
   const run = (...args) => {
+    const input = typeof args.at(-1) === "object" ? args.pop().input : "";
     const result = spawnSync(process.execPath, [cli, ...args], {
       env: { ...process.env, HOME: home },
       encoding: "utf8",
+      input,
     });
     return {
       status: result.status,
       stderr: result.stderr.trim(),
+      error: result.stderr.startsWith("{")
+        ? JSON.parse(result.stderr).error
+        : undefined,
       json:
         result.status === 0 && result.stdout.startsWith("{")
           ? JSON.parse(result.stdout)
@@ -140,4 +145,87 @@ test("rejects unknown, duplicate, and invalid input", (t) => {
   );
   assert.equal(run("delete-group").status, 1);
   assert.equal(stored().revision, 3);
+});
+
+test("applies a batch of operations as one revision", (t) => {
+  const { run, stored } = fixture(t);
+  const operations = [
+    { op: "add-group", title: "Reading", browser: "Safari" },
+    {
+      op: "add-links",
+      group: "Reading",
+      links: [
+        { url: "https://example.com/a", title: "First" },
+        "https://example.com/b",
+      ],
+    },
+    { op: "edit-link", group: "Work", link: "Docs", title: "Manual" },
+  ];
+  const preview = run("apply", "--dry-run", {
+    input: JSON.stringify(operations),
+  }).json;
+  assert.equal(preview.changed, false);
+  assert.equal(stored().revision, 3);
+
+  const result = run("apply", { input: JSON.stringify(operations) }).json;
+  assert.equal(result.revision, 4);
+  assert.deepEqual(
+    result.results.map(({ op }) => op),
+    ["add-group", "add-links", "edit-link"],
+  );
+  assert.deepEqual(
+    stored().db.groups.map(({ title, links }) => ({
+      title,
+      links: links.map((link) => link.title),
+    })),
+    [
+      { title: "Reading", links: ["First", "b"] },
+      { title: "Work", links: ["Manual"] },
+    ],
+  );
+});
+
+test("a failing operation leaves the whole batch unwritten", (t) => {
+  const { run, stored } = fixture(t);
+  const { status, error } = run("apply", {
+    input: JSON.stringify([
+      { op: "add-group", title: "Reading" },
+      { op: "delete-group", group: "Missing" },
+    ]),
+  });
+  assert.equal(status, 1);
+  assert.equal(error.code, "not_found");
+  assert.equal(error.operation, 2);
+  assert.equal(stored().revision, 3);
+
+  assert.equal(
+    run("apply", { input: '[{"op": "add-group", "name": "X"}]' }).error.code,
+    "invalid",
+  );
+  assert.equal(run("apply", { input: "not json" }).error.code, "invalid");
+});
+
+test("expect-revision refuses to write over a newer revision", (t) => {
+  const { run, stored } = fixture(t);
+  const { error } = run("delete-group", "Work", "--expect-revision", "2");
+  assert.deepEqual(
+    { code: error.code, expected: error.expected, actual: error.actual },
+    { code: "revision_mismatch", expected: 2, actual: 3 },
+  );
+  assert.equal(stored().db.groups.length, 1);
+  assert.equal(
+    run("delete-group", "Work", "--expect-revision", "3").json.changed,
+    true,
+  );
+});
+
+test("ambiguous references list their candidates", (t) => {
+  const { run } = fixture(t);
+  run("add-links", "Work", "https://example.org/docs", "--title", "Docs");
+  const { error } = run("delete-links", "Work", "Docs");
+  assert.equal(error.code, "ambiguous");
+  assert.deepEqual(
+    error.candidates.map(({ url }) => url),
+    ["https://example.org/docs", "https://example.com/docs"],
+  );
 });
