@@ -6,7 +6,7 @@ Organize links into custom groups and open them all at once with keyboard shortc
 
 - **Create Link Groups**: Organize your frequently used links into named groups
 - **Bulk Import**: Paste multiple URLs at once to quickly populate a group
-- **Browser Selection**: Choose which browser to open links in (Chrome, Safari, Firefox, Arc, Edge, Brave, Vivaldi, or system default)
+- **Browser Selection**: Choose which browser to open links in (Chrome, Safari, Firefox, Arc, Ardia, Edge, Brave, Vivaldi, or system default)
 - **Keyboard Shortcuts**: Create Raycast Quicklinks to open all links in a group with a single shortcut
 - **Deeplink Support**: Generate deeplinks to trigger groups from other apps or scripts
 - **Import & Export**: Back up and restore groups as JSON (merge or replace), or export a file the Pins extension can import

@@ -13,6 +13,7 @@ export type Browser =
   | "com.brave.Browser"
   | "org.mozilla.firefox"
   | "company.thebrowser.Browser"
+  | "com.ardia.browser"
   | "com.microsoft.edgemac";
 
 export const BROWSER_OPTIONS: { value: Browser; title: string }[] = [
@@ -23,6 +24,7 @@ export const BROWSER_OPTIONS: { value: Browser; title: string }[] = [
   { value: "com.brave.Browser", title: "Brave" },
   { value: "org.mozilla.firefox", title: "Firefox" },
   { value: "company.thebrowser.Browser", title: "Arc" },
+  { value: "com.ardia.browser", title: "Ardia" },
   { value: "com.microsoft.edgemac", title: "Microsoft Edge" },
 ];
 

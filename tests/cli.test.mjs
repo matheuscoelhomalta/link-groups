@@ -83,6 +83,12 @@ test("lists and shows groups", (t) => {
   );
 });
 
+test("keeps Ardia as the group browser across reads", (t) => {
+  const { run } = fixture(t);
+  assert.equal(run("set-browser", "Work", "Ardia").status, 0);
+  assert.equal(run("show", "Work").json.group.browser, "com.ardia.browser");
+});
+
 test("writes group and link changes through the sync server", (t) => {
   const { run, stored } = fixture(t);
   const created = run("add-group", "Reading", "--browser", "safari").json;
